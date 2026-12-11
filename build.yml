@@ -1,0 +1,1605 @@
+# Word Search Solver: this single file builds the whole Android app on GitHub.
+name: Build Word Search Solver APK
+on: [push, workflow_dispatch]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+      - name: Write project files
+        run: |
+          mkdir -p app/src/main/java/com/example/wordsolver app/src/main/res/xml app/src/main/res/values app/src/main/assets
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "WordSolver"
+          include(":app")
+          EOF
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+          cat > gradle.properties <<'EOF'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx3g
+          EOF
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          // The GitHub build passes these in, so every build gets a higher version number and knows its own repo.
+          val buildNumber: Int = (project.findProperty("buildNumber") as String?)?.toIntOrNull() ?: 1
+          val repoName: String = (project.findProperty("repoName") as String?) ?: ""
+
+          android {
+              namespace = "com.example.wordsolver"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.example.wordsolver"
+                  minSdk = 30
+                  targetSdk = 34
+                  versionCode = buildNumber
+                  versionName = "build $buildNumber"
+                  buildConfigField("String", "REPO", "\"$repoName\"")
+              }
+              buildFeatures {
+                  buildConfig = true
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+
+          dependencies {
+              implementation("com.google.mlkit:text-recognition:16.0.1")
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+
+              <queries>
+                  <intent>
+                      <action android:name="android.intent.action.MAIN" />
+                      <category android:name="android.intent.category.LAUNCHER" />
+                  </intent>
+              </queries>
+
+              <application
+                  android:label="Word Search Solver"
+                  android:theme="@android:style/Theme.Material.Light">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <activity
+                      android:name=".SettingsActivity"
+                      android:exported="true" />
+
+                  <receiver
+                      android:name=".InstallReceiver"
+                      android:exported="false" />
+
+                  <service
+                      android:name=".SolverService"
+                      android:exported="true"
+                      android:label="Word Search Solver"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.accessibilityservice"
+                          android:resource="@xml/accessibility_config" />
+                  </service>
+              </application>
+          </manifest>
+          EOF
+          cat > app/src/main/res/xml/accessibility_config.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:notificationTimeout="100"
+              android:canPerformGestures="true"
+              android:canTakeScreenshot="true"
+              android:settingsActivity="com.example.wordsolver.SettingsActivity"
+              android:description="@string/service_desc" />
+          EOF
+          cat > app/src/main/res/values/strings.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="service_desc">Reads the screen to find words in word-search puzzles and swipes them for you.</string>
+          </resources>
+          EOF
+          cat > app/src/main/java/com/example/wordsolver/MainActivity.kt <<'EOF'
+          package com.example.wordsolver
+
+          import android.app.Activity
+          import android.content.Intent
+          import android.net.Uri
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.TextView
+
+          class MainActivity : Activity() {
+              private lateinit var status: TextView
+              private lateinit var updateBtn: Button
+              private var pending: Updater.Info? = null
+              private var working = false
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val pad = (24 * resources.displayMetrics.density).toInt()
+                  val layout = LinearLayout(this)
+                  layout.orientation = LinearLayout.VERTICAL
+                  layout.setPadding(pad, pad, pad, pad)
+
+                  val info = TextView(this)
+                  info.textSize = 16f
+                  info.text = "Word Search Solver (build ${BuildConfig.VERSION_CODE})\n\n" +
+                      "1. Tap 'App info', open the three-dot menu and choose 'Allow restricted settings' (Android 13+).\n\n" +
+                      "2. Tap 'Accessibility settings', open Installed apps, choose Word Search Solver and turn it on.\n\n" +
+                      "3. Open your puzzle and tap the blue SOLVE button (drag it if it covers letters). Tap the red STOP button to cancel.\n\n" +
+                      "Use Settings (or long-press the SOLVE button) to pick the game, set the swipe speed, find bonus words and see what the last scan read."
+                  layout.addView(info)
+
+                  status = TextView(this)
+                  status.textSize = 15f
+                  status.setPadding(0, pad / 2, 0, 0)
+                  layout.addView(status)
+
+                  updateBtn = Button(this)
+                  updateBtn.text = "Check for updates"
+                  updateBtn.setOnClickListener {
+                      val p = pending
+                      if (p == null) checkForUpdate() else downloadAndInstall(p)
+                  }
+                  layout.addView(updateBtn)
+
+                  val settings = Button(this)
+                  settings.text = "Settings"
+                  settings.setOnClickListener { startActivity(Intent(this, SettingsActivity::class.java)) }
+                  layout.addView(settings)
+
+                  val appInfo = Button(this)
+                  appInfo.text = "App info"
+                  appInfo.setOnClickListener {
+                      startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+                  }
+                  layout.addView(appInfo)
+
+                  val acc = Button(this)
+                  acc.text = "Accessibility settings"
+                  acc.setOnClickListener { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+                  layout.addView(acc)
+
+                  val scroll = ScrollView(this)
+                  scroll.addView(layout)
+                  setContentView(scroll)
+
+                  checkForUpdate()
+              }
+
+              private fun checkForUpdate() {
+                  if (working) return
+                  val repo = Updater.repo(this)
+                  if (repo.isEmpty()) {
+                      status.text = "Updates: set the GitHub repo in Settings."
+                      return
+                  }
+                  working = true
+                  updateBtn.isEnabled = false
+                  status.text = "Checking for updates..."
+                  val token = Updater.token(this)
+                  Thread {
+                      val result: Pair<String, Updater.Info?> = try {
+                          val latest = Updater.fetchLatest(repo, token)
+                          if (latest != null && latest.build > BuildConfig.VERSION_CODE) {
+                              Pair("Update available: " + latest.tag + " (you have build " + BuildConfig.VERSION_CODE + ")", latest)
+                          } else {
+                              Pair("Up to date (build " + BuildConfig.VERSION_CODE + ")", null)
+                          }
+                      } catch (e: Exception) {
+                          Pair("Could not check for updates: " + e.message, null)
+                      }
+                      runOnUiThread {
+                          val found = result.second
+                          pending = found
+                          status.text = result.first
+                          updateBtn.text = if (found != null) "Download and install " + found.tag else "Check for updates"
+                          updateBtn.isEnabled = true
+                          working = false
+                      }
+                  }.start()
+              }
+
+              private fun downloadAndInstall(info: Updater.Info) {
+                  if (working) return
+                  working = true
+                  updateBtn.isEnabled = false
+                  val token = Updater.token(this)
+                  Thread {
+                      try {
+                          val f = Updater.download(this, info, token) { pct ->
+                              runOnUiThread { status.text = "Downloading " + info.tag + "... " + pct + "%" }
+                          }
+                          runOnUiThread { status.text = "Installing... confirm if Android asks." }
+                          Updater.install(this, f)
+                      } catch (e: Exception) {
+                          runOnUiThread { status.text = "Update failed: " + e.message }
+                      }
+                      runOnUiThread {
+                          updateBtn.isEnabled = true
+                          working = false
+                      }
+                  }.start()
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/example/wordsolver/SettingsActivity.kt <<'EOF'
+          package com.example.wordsolver
+
+          import android.app.Activity
+          import android.app.AlertDialog
+          import android.content.ClipData
+          import android.content.ClipboardManager
+          import android.content.Intent
+          import android.content.SharedPreferences
+          import android.graphics.Typeface
+          import android.os.Bundle
+          import android.text.InputType
+          import android.widget.Button
+          import android.widget.CheckBox
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.SeekBar
+          import android.widget.TextView
+
+          class SettingsActivity : Activity() {
+              private lateinit var prefs: SharedPreferences
+              private lateinit var targetView: TextView
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  prefs = Prefs.get(this)
+                  val pad = (20 * resources.displayMetrics.density).toInt()
+                  val root = LinearLayout(this)
+                  root.orientation = LinearLayout.VERTICAL
+                  root.setPadding(pad, pad, pad, pad)
+
+                  root.addView(heading("Game"))
+                  targetView = TextView(this)
+                  targetView.textSize = 16f
+                  root.addView(targetView)
+                  val pick = Button(this)
+                  pick.text = "Choose game"
+                  pick.setOnClickListener { pickGame() }
+                  root.addView(pick)
+                  showTarget()
+
+                  root.addView(heading("Swiping"))
+                  root.addView(slider("Swipe speed", 1, 10, Prefs.SPEED, 5) { "$it of 10 (higher = faster)" })
+                  root.addView(slider("Pause between words", 0, 20, Prefs.PAUSE, 5) { String.format("%.1f s", it / 10f) })
+
+                  root.addView(heading("Bonus words"))
+                  root.addView(toggle("After the listed words, also find every other word in the grid", Prefs.BONUS, false))
+                  root.addView(slider("Minimum bonus word length", 3, 8, Prefs.BONUS_MIN, 4) { "$it letters" })
+                  root.addView(toggle("Include rare words (more swipes, slower)", Prefs.BONUS_FULL, false))
+                  root.addView(note("Bonus words are swiped after the listed ones, longest first. Tap the red STOP button to cut it short."))
+
+                  root.addView(heading("Troubleshooting"))
+                  root.addView(toggle("Pull up the navigation bar before each scan", Prefs.NAVBAR, Prefs.nudgeDefault(this)))
+                  root.addView(note("On by default for 3-button navigation. It fixes SOLVE doing nothing in some full-screen games. Leave it off with gesture navigation: the swipe would send you Home."))
+                  root.addView(toggle("Test mode: scan and report, but don't swipe", Prefs.DRY_RUN, false))
+                  root.addView(note("Use this to check that the grid and words are read correctly. The result appears in the log below and in a message."))
+
+                  root.addView(heading("Updates"))
+                  root.addView(note("This is build ${BuildConfig.VERSION_CODE}. The app looks for newer builds in your GitHub releases (open the app's main screen to install one). The repo is filled in by the build; the token is only needed if the repo is private."))
+                  val repoBox = EditText(this)
+                  repoBox.hint = BuildConfig.REPO.ifEmpty { "owner/repo" }
+                  repoBox.setText(prefs.getString(Prefs.REPO, "") ?: "")
+                  root.addView(repoBox)
+                  val tokenBox = EditText(this)
+                  tokenBox.hint = "Access token (private repo only)"
+                  tokenBox.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                  tokenBox.setText(prefs.getString(Prefs.TOKEN, "") ?: "")
+                  root.addView(tokenBox)
+                  val saveUpd = Button(this)
+                  saveUpd.text = "Save update settings"
+                  saveUpd.setOnClickListener {
+                      prefs.edit()
+                          .putString(Prefs.REPO, repoBox.text.toString().trim())
+                          .putString(Prefs.TOKEN, tokenBox.text.toString().trim())
+                          .apply()
+                  }
+                  root.addView(saveUpd)
+
+                  root.addView(heading("Activity log and last scan"))
+                  val log = (prefs.getString(Prefs.LOG, "") ?: "").split("\n").filter { it.isNotEmpty() }.reversed().take(60).joinToString("\n")
+                  val saved = prefs.getString(Prefs.REPORT, "") ?: ""
+                  val text = "ACTIVITY LOG (newest first)\n" + (if (log.isEmpty()) "(empty)" else log) +
+                      "\n\nLAST SCAN\n" + (if (saved.isEmpty()) "(no scan yet)" else saved)
+                  val rep = TextView(this)
+                  rep.typeface = Typeface.MONOSPACE
+                  rep.textSize = 11f
+                  rep.setTextIsSelectable(true)
+                  rep.text = text
+                  root.addView(rep)
+                  val copy = Button(this)
+                  copy.text = "Copy log and report"
+                  copy.setOnClickListener {
+                      val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+                      cm.setPrimaryClip(ClipData.newPlainText("report", text))
+                  }
+                  root.addView(copy)
+
+                  val scroll = ScrollView(this)
+                  scroll.addView(root)
+                  setContentView(scroll)
+              }
+
+              private fun heading(s: String): TextView {
+                  val t = TextView(this)
+                  t.text = s
+                  t.textSize = 20f
+                  t.setTypeface(null, Typeface.BOLD)
+                  t.setPadding(0, (16 * resources.displayMetrics.density).toInt(), 0, 0)
+                  return t
+              }
+
+              private fun note(s: String): TextView {
+                  val t = TextView(this)
+                  t.text = s
+                  t.textSize = 13f
+                  return t
+              }
+
+              private fun toggle(title: String, key: String, def: Boolean): CheckBox {
+                  val c = CheckBox(this)
+                  c.text = title
+                  c.textSize = 16f
+                  c.isChecked = prefs.getBoolean(key, def)
+                  c.setOnCheckedChangeListener { _, on -> prefs.edit().putBoolean(key, on).apply() }
+                  return c
+              }
+
+              private fun slider(title: String, min: Int, max: Int, key: String, def: Int, fmt: (Int) -> String): LinearLayout {
+                  val box = LinearLayout(this)
+                  box.orientation = LinearLayout.VERTICAL
+                  val label = TextView(this)
+                  label.textSize = 16f
+                  val bar = SeekBar(this)
+                  bar.max = max - min
+                  val cur = prefs.getInt(key, def).coerceIn(min, max)
+                  bar.progress = cur - min
+                  label.text = title + ": " + fmt(cur)
+                  bar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                      override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
+                          label.text = title + ": " + fmt(p + min)
+                          prefs.edit().putInt(key, p + min).apply()
+                      }
+
+                      override fun onStartTrackingTouch(s: SeekBar?) {}
+
+                      override fun onStopTrackingTouch(s: SeekBar?) {}
+                  })
+                  box.addView(label)
+                  box.addView(bar)
+                  return box
+              }
+
+              private fun showTarget() {
+                  val n = prefs.getString(Prefs.TARGET_NAME, "") ?: ""
+                  targetView.text = "Works in: " + (if (n.isEmpty()) "any app" else n)
+              }
+
+              private fun pickGame() {
+                  val pm = packageManager
+                  val q = Intent(Intent.ACTION_MAIN)
+                  q.addCategory(Intent.CATEGORY_LAUNCHER)
+                  val apps = pm.queryIntentActivities(q, 0)
+                      .map { Pair(it.loadLabel(pm).toString(), it.activityInfo.packageName) }
+                      .filter { it.second != packageName }
+                      .distinctBy { it.second }
+                      .sortedBy { it.first.lowercase() }
+                  val names = ArrayList<String>()
+                  names.add("Any app (no restriction)")
+                  for (a in apps) names.add(a.first)
+                  AlertDialog.Builder(this)
+                      .setTitle("Choose the game")
+                      .setItems(names.toTypedArray()) { _, i ->
+                          val e = prefs.edit()
+                          if (i == 0) {
+                              e.putString(Prefs.TARGET_PKG, "").putString(Prefs.TARGET_NAME, "")
+                          } else {
+                              e.putString(Prefs.TARGET_PKG, apps[i - 1].second).putString(Prefs.TARGET_NAME, apps[i - 1].first)
+                          }
+                          e.apply()
+                          showTarget()
+                      }
+                      .show()
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/example/wordsolver/Prefs.kt <<'EOF'
+          package com.example.wordsolver
+
+          import android.content.Context
+          import android.content.SharedPreferences
+          import android.provider.Settings
+
+          object Prefs {
+              const val TARGET_PKG = "target_pkg"
+              const val TARGET_NAME = "target_name"
+              const val SPEED = "speed"
+              const val PAUSE = "pause"
+              const val BONUS = "bonus"
+              const val BONUS_MIN = "bonus_min"
+              const val BONUS_FULL = "bonus_full"
+              const val NAVBAR = "navbar_nudge"
+              const val REPORT = "report"
+              const val LOG = "log"
+              const val REPO = "repo"
+              const val TOKEN = "token"
+              const val LAST_CHECK = "last_check"
+              const val DRY_RUN = "dry_run"
+
+              fun get(c: Context): SharedPreferences = c.getSharedPreferences("ws_prefs", Context.MODE_PRIVATE)
+
+              /** The navigation-bar pull-up is on by default when the phone uses the 3-button bar (not gesture navigation). */
+              fun nudgeDefault(c: Context): Boolean = Settings.Secure.getInt(c.contentResolver, "navigation_mode", 0) == 0
+          }
+          EOF
+          cat > app/src/main/java/com/example/wordsolver/Updater.kt <<'EOF'
+          package com.example.wordsolver
+
+          import android.app.PendingIntent
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.PackageInstaller
+          import android.os.Build
+          import org.json.JSONObject
+          import java.io.File
+          import java.net.HttpURLConnection
+          import java.net.URL
+
+          /** Looks for a newer build in the repo's GitHub Releases, downloads it and hands it to Android's installer. */
+          object Updater {
+              class Info(val build: Int, val tag: String, val browserUrl: String, val apiUrl: String, val size: Long)
+
+              fun repo(ctx: Context): String {
+                  val r = (Prefs.get(ctx).getString(Prefs.REPO, "") ?: "").trim()
+                  return if (r.isNotEmpty()) r else BuildConfig.REPO
+              }
+
+              fun token(ctx: Context): String = (Prefs.get(ctx).getString(Prefs.TOKEN, "") ?: "").trim()
+
+              /** GET with manual redirects, so the access token is never sent on to the file-hosting server. */
+              private fun open(url: String, token: String, accept: String): HttpURLConnection {
+                  var u = url
+                  var auth = token
+                  for (hop in 0..4) {
+                      val c = URL(u).openConnection() as HttpURLConnection
+                      c.instanceFollowRedirects = false
+                      c.connectTimeout = 15000
+                      c.readTimeout = 30000
+                      c.setRequestProperty("Accept", accept)
+                      c.setRequestProperty("User-Agent", "WordSearchSolver")
+                      if (auth.isNotEmpty()) c.setRequestProperty("Authorization", "Bearer $auth")
+                      val code = c.responseCode
+                      if (code in 300..399) {
+                          val loc = c.getHeaderField("Location")
+                          c.disconnect()
+                          if (loc == null) throw Exception("redirect without a location")
+                          u = loc
+                          auth = ""
+                          continue
+                      }
+                      if (code != 200) {
+                          c.disconnect()
+                          val why = when (code) {
+                              404 -> "HTTP 404 (repo not found, no release yet, or private repo without a token)"
+                              401, 403 -> "HTTP $code (token missing or wrong, or rate limited)"
+                              else -> "HTTP $code"
+                          }
+                          throw Exception(why)
+                      }
+                      return c
+                  }
+                  throw Exception("too many redirects")
+              }
+
+              /** Newest release that has an .apk attached, or null. Tags look like build-12. */
+              fun fetchLatest(repo: String, token: String): Info? {
+                  val c = open("https://api.github.com/repos/$repo/releases/latest", token, "application/vnd.github+json")
+                  val body = c.inputStream.bufferedReader().use { it.readText() }
+                  c.disconnect()
+                  val j = JSONObject(body)
+                  val tag = j.getString("tag_name")
+                  val n = tag.substringAfterLast('-').toIntOrNull() ?: return null
+                  val assets = j.getJSONArray("assets")
+                  for (i in 0 until assets.length()) {
+                      val a = assets.getJSONObject(i)
+                      if (a.getString("name").endsWith(".apk")) {
+                          return Info(n, tag, a.getString("browser_download_url"), a.getString("url"), a.getLong("size"))
+                      }
+                  }
+                  return null
+              }
+
+              fun download(ctx: Context, info: Info, token: String, progress: (Int) -> Unit): File {
+                  val url = if (token.isEmpty()) info.browserUrl else info.apiUrl
+                  val accept = if (token.isEmpty()) "*/*" else "application/octet-stream"
+                  val c = open(url, token, accept)
+                  val dir = File(ctx.cacheDir, "update")
+                  dir.mkdirs()
+                  val f = File(dir, "update.apk")
+                  c.inputStream.use { input ->
+                      f.outputStream().use { out ->
+                          val buf = ByteArray(65536)
+                          var total = 0L
+                          var last = -1
+                          while (true) {
+                              val n = input.read(buf)
+                              if (n < 0) break
+                              out.write(buf, 0, n)
+                              total += n
+                              if (info.size > 0) {
+                                  val pct = (total * 100 / info.size).toInt()
+                                  if (pct != last) {
+                                      last = pct
+                                      progress(pct)
+                                  }
+                              }
+                          }
+                      }
+                  }
+                  c.disconnect()
+                  if (f.length() < 100000) throw Exception("downloaded file is too small")
+                  return f
+              }
+
+              /** Hands the APK to Android's installer; Android may ask you to confirm. */
+              fun install(ctx: Context, f: File) {
+                  val installer = ctx.packageManager.packageInstaller
+                  val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
+                  if (Build.VERSION.SDK_INT >= 31) {
+                      params.setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED)
+                  }
+                  val sid = installer.createSession(params)
+                  installer.openSession(sid).use { session ->
+                      session.openWrite("update.apk", 0, f.length()).use { out ->
+                          f.inputStream().use { it.copyTo(out) }
+                          session.fsync(out)
+                      }
+                      val pi = PendingIntent.getBroadcast(
+                          ctx, sid, Intent(ctx, InstallReceiver::class.java),
+                          PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+                      )
+                      session.commit(pi.intentSender)
+                  }
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/example/wordsolver/InstallReceiver.kt <<'EOF'
+          package com.example.wordsolver
+
+          import android.content.BroadcastReceiver
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.PackageInstaller
+          import android.os.Build
+          import android.widget.Toast
+
+          /** Receives the installer's progress: shows Android's confirm screen, or reports a failure. */
+          class InstallReceiver : BroadcastReceiver() {
+              override fun onReceive(ctx: Context, intent: Intent) {
+                  val status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, -1)
+                  if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
+                      val confirm = confirmIntent(intent)
+                      if (confirm != null) {
+                          confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                          ctx.startActivity(confirm)
+                      }
+                  } else if (status != PackageInstaller.STATUS_SUCCESS) {
+                      val msg = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE) ?: "unknown error"
+                      Toast.makeText(ctx, "Update failed: $msg", Toast.LENGTH_LONG).show()
+                  }
+              }
+
+              @Suppress("DEPRECATION")
+              private fun confirmIntent(i: Intent): Intent? =
+                  if (Build.VERSION.SDK_INT >= 33) i.getParcelableExtra(Intent.EXTRA_INTENT, Intent::class.java)
+                  else i.getParcelableExtra(Intent.EXTRA_INTENT)
+          }
+          EOF
+          cat > app/src/main/java/com/example/wordsolver/SolverService.kt <<'EOF'
+          package com.example.wordsolver
+
+          import android.accessibilityservice.AccessibilityService
+          import android.accessibilityservice.AccessibilityService.GestureResultCallback
+          import android.accessibilityservice.AccessibilityService.ScreenshotResult
+          import android.accessibilityservice.AccessibilityService.TakeScreenshotCallback
+          import android.accessibilityservice.GestureDescription
+          import android.content.Intent
+          import android.content.SharedPreferences
+          import android.graphics.Bitmap
+          import android.graphics.Color
+          import android.graphics.Path
+          import android.graphics.PixelFormat
+          import android.graphics.Rect
+          import android.os.Handler
+          import android.os.Looper
+          import android.view.Display
+          import android.view.Gravity
+          import android.view.MotionEvent
+          import android.view.View
+          import android.view.WindowManager
+          import android.view.accessibility.AccessibilityEvent
+          import android.widget.TextView
+          import android.widget.Toast
+          import com.google.mlkit.vision.common.InputImage
+          import com.google.mlkit.vision.text.TextRecognition
+          import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+          import kotlin.math.abs
+
+          class SolverService : AccessibilityService() {
+              private val handler = Handler(Looper.getMainLooper())
+              private lateinit var wm: WindowManager
+              private lateinit var prefs: SharedPreferences
+              private var button: TextView? = null
+              private var stopBtn: TextView? = null
+              private var stopLp: WindowManager.LayoutParams? = null
+              private var busy = false
+              private var runId = 0
+              private var currentPkg = ""
+              private val logLines = ArrayList<String>()
+              private val timeFmt = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US)
+
+              private val recognizer by lazy { TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS) }
+              private val watchdog = Runnable { endRun("No progress for 25 s - reset") }
+              private val prefListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+                  if (key == Prefs.TARGET_PKG) refreshButton()
+              }
+
+              override fun onServiceConnected() {
+                  wm = getSystemService(WINDOW_SERVICE) as WindowManager
+                  prefs = Prefs.get(this)
+                  prefs.registerOnSharedPreferenceChangeListener(prefListener)
+                  val old = prefs.getString(Prefs.LOG, "") ?: ""
+                  if (old.isNotEmpty()) logLines.addAll(old.split("\n"))
+                  addButton()
+                  addStopButton()
+                  refreshButton()
+                  logEvent("service connected")
+              }
+
+              // Track which app is in front so the button can be limited to the chosen game
+              override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+                  if (event == null || event.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
+                  val pkg = event.packageName?.toString() ?: return
+                  if (pkg == packageName || pkg == "com.android.systemui" || pkg.contains("inputmethod")) return
+                  if (packageManager.getLaunchIntentForPackage(pkg) == null) return // ignore system overlays
+                  if (pkg != currentPkg) {
+                      currentPkg = pkg
+                      logEvent("foreground app: $pkg")
+                      val t = target()
+                      if (busy && t.isNotEmpty() && t != pkg) endRun("Left the game - stopped") else refreshButton()
+                  }
+              }
+
+              override fun onInterrupt() {}
+
+              override fun onDestroy() {
+                  try {
+                      prefs.unregisterOnSharedPreferenceChangeListener(prefListener)
+                      button?.let { wm.removeView(it) }
+                      stopBtn?.let { wm.removeView(it) }
+                  } catch (e: Exception) {
+                  }
+                  super.onDestroy()
+              }
+
+              // ---------- log ----------
+
+              private fun logEvent(msg: String) {
+                  if (!::prefs.isInitialized) return
+                  logLines.add(timeFmt.format(java.util.Date()) + " " + msg)
+                  while (logLines.size > 100) logLines.removeAt(0)
+                  prefs.edit().putString(Prefs.LOG, logLines.joinToString("\n")).apply()
+              }
+
+              private fun saveReport(s: String) {
+                  prefs.edit().putString(Prefs.REPORT, s).apply()
+              }
+
+              private fun toast(msg: String) {
+                  Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+              }
+
+              private fun target(): String = prefs.getString(Prefs.TARGET_PKG, "") ?: ""
+
+              // ---------- floating buttons ----------
+
+              private fun overlayParams(w: Int, h: Int): WindowManager.LayoutParams {
+                  val lp = WindowManager.LayoutParams(
+                      w,
+                      h,
+                      WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                      PixelFormat.TRANSLUCENT
+                  )
+                  lp.gravity = Gravity.TOP or Gravity.START
+                  return lp
+              }
+
+              // blue SOLVE button: tap = solve, drag = move
+              private fun addButton() {
+                  val d = resources.displayMetrics.density
+                  val btn = TextView(this)
+                  btn.text = "SOLVE"
+                  btn.setTextColor(Color.WHITE)
+                  btn.textSize = 11f
+                  btn.gravity = Gravity.CENTER
+                  btn.setBackgroundColor(0xCC1565C0.toInt())
+                  val lp = overlayParams((64 * d).toInt(), (40 * d).toInt())
+                  lp.x = 0
+                  lp.y = (resources.displayMetrics.heightPixels * 0.12f).toInt()
+
+                  var sx = 0f
+                  var sy = 0f
+                  var ox = 0
+                  var oy = 0
+                  var moved = false
+                  var longDone = false
+                  val longPress = Runnable {
+                      longDone = true
+                      openSettings()
+                  }
+                  btn.setOnTouchListener { _, e ->
+                      when (e.action) {
+                          MotionEvent.ACTION_DOWN -> {
+                              sx = e.rawX
+                              sy = e.rawY
+                              ox = lp.x
+                              oy = lp.y
+                              moved = false
+                              longDone = false
+                              handler.postDelayed(longPress, 700)
+                          }
+                          MotionEvent.ACTION_MOVE -> {
+                              val dx = e.rawX - sx
+                              val dy = e.rawY - sy
+                              if (abs(dx) > 10 * d || abs(dy) > 10 * d) moved = true
+                              if (moved) {
+                                  handler.removeCallbacks(longPress)
+                                  lp.x = ox + dx.toInt()
+                                  lp.y = oy + dy.toInt()
+                                  wm.updateViewLayout(btn, lp)
+                              }
+                          }
+                          MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                              handler.removeCallbacks(longPress)
+                              if (e.action == MotionEvent.ACTION_UP && !moved && !longDone) solve()
+                          }
+                      }
+                      true
+                  }
+                  wm.addView(btn, lp)
+                  button = btn
+              }
+
+              // red STOP button: shown only while a run is in progress
+              private fun addStopButton() {
+                  val d = resources.displayMetrics.density
+                  val sb = TextView(this)
+                  sb.text = "STOP"
+                  sb.setTextColor(Color.WHITE)
+                  sb.textSize = 12f
+                  sb.gravity = Gravity.CENTER
+                  sb.setBackgroundColor(0xDDC62828.toInt())
+                  val lp = overlayParams((76 * d).toInt(), (52 * d).toInt())
+                  lp.x = (resources.displayMetrics.widthPixels - lp.width) / 2
+                  lp.y = (resources.displayMetrics.heightPixels * 0.80f).toInt()
+                  sb.visibility = View.GONE
+                  sb.setOnClickListener {
+                      logEvent("STOP pressed")
+                      endRun("Stopped")
+                  }
+                  wm.addView(sb, lp)
+                  stopBtn = sb
+                  stopLp = lp
+              }
+
+              private fun showStop(label: String) {
+                  stopBtn?.text = label
+                  stopBtn?.visibility = View.VISIBLE
+              }
+
+              /** Park STOP just outside the grid so swipes never land on it. */
+              private fun placeStop(lay: Layout, sw: Int, sh: Int) {
+                  val v = stopBtn ?: return
+                  val lp = stopLp ?: return
+                  val gap = 12 * resources.displayMetrics.density
+                  val pitch = if (lay.ys.size > 1) lay.ys[1] - lay.ys[0] else 100f
+                  val top = lay.ys.first() - pitch / 2
+                  val bottom = lay.ys.last() + pitch / 2
+                  lp.x = (sw - lp.width) / 2
+                  lp.y = when {
+                      sh - bottom >= lp.height + 2 * gap -> (bottom + gap).toInt()
+                      top >= lp.height + 2 * gap -> (top - lp.height - gap).toInt()
+                      else -> 0
+                  }
+                  wm.updateViewLayout(v, lp)
+              }
+
+              /** Long-press on SOLVE opens the app's Settings screen. */
+              private fun openSettings() {
+                  try {
+                      val i = Intent(this, SettingsActivity::class.java)
+                      i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                      startActivity(i)
+                  } catch (ex: Exception) {
+                      toast("Open the Word Search Solver app and tap Settings")
+                  }
+              }
+
+              /** At most every 12 hours, quietly look for a newer release and say so with a toast. */
+              private fun maybeCheckUpdate() {
+                  val now = System.currentTimeMillis()
+                  if (now - prefs.getLong(Prefs.LAST_CHECK, 0L) < 12L * 3600L * 1000L) return
+                  val repo = Updater.repo(this)
+                  if (repo.isEmpty()) return
+                  val token = Updater.token(this)
+                  prefs.edit().putLong(Prefs.LAST_CHECK, now).apply()
+                  Thread {
+                      try {
+                          val info = Updater.fetchLatest(repo, token)
+                          if (info != null && info.build > BuildConfig.VERSION_CODE) {
+                              Handler(Looper.getMainLooper()).post {
+                                  logEvent("update available: " + info.tag)
+                                  toast("Update available (" + info.tag + "). Open Word Search Solver to install it.")
+                              }
+                          }
+                      } catch (ex: Exception) {
+                      }
+                  }.start()
+              }
+
+              /** Button shows in every app, or only in the game picked in Settings. */
+              private fun refreshButton() {
+                  val b = button ?: return
+                  if (busy) return
+                  val t = target()
+                  val show = t.isEmpty() || currentPkg.isEmpty() || t == currentPkg
+                  b.visibility = if (show) View.VISIBLE else View.GONE
+              }
+
+              // ---------- run control ----------
+
+              private fun armWatchdog() {
+                  handler.removeCallbacks(watchdog)
+                  handler.postDelayed(watchdog, 25000)
+              }
+
+              /** Ends (or cancels) the current run: drops every pending callback, hides STOP, brings SOLVE back. */
+              private fun endRun(msg: String?) {
+                  handler.removeCallbacksAndMessages(null)
+                  runId++
+                  busy = false
+                  stopBtn?.visibility = View.GONE
+                  if (msg != null) {
+                      logEvent(msg)
+                      toast(msg)
+                  }
+                  refreshButton()
+              }
+
+              private fun solve() {
+                  logEvent("SOLVE tapped" + (if (busy) " (ignored, still busy)" else ""))
+                  if (busy) return
+                  maybeCheckUpdate()
+                  busy = true
+                  val id = ++runId
+                  button?.visibility = View.INVISIBLE
+                  armWatchdog()
+                  if (prefs.getBoolean(Prefs.NAVBAR, Prefs.nudgeDefault(this))) {
+                      nudgeNavBar(id) { capture(id) }
+                  } else {
+                      handler.postDelayed({ if (id == runId) capture(id) }, 350)
+                  }
+              }
+
+              /** Swipe up from the bottom-left edge, which makes a hidden 3-button navigation bar appear. */
+              private fun nudgeNavBar(id: Int, then: () -> Unit) {
+                  val b = wm.maximumWindowMetrics.bounds
+                  val x = b.width() * 0.08f
+                  val p = Path()
+                  p.moveTo(x, b.height() - 2f)
+                  p.lineTo(x, b.height() * 0.88f)
+                  val g = GestureDescription.Builder()
+                      .addStroke(GestureDescription.StrokeDescription(p, 0L, 200L))
+                      .build()
+                  logEvent("pulling up navigation bar")
+                  val cb = object : GestureResultCallback() {
+                      override fun onCompleted(gestureDescription: GestureDescription?) {
+                          handler.postDelayed({ if (id == runId) then() }, 700)
+                      }
+
+                      override fun onCancelled(gestureDescription: GestureDescription?) {
+                          logEvent("navigation bar swipe was cancelled")
+                          handler.postDelayed({ if (id == runId) then() }, 700)
+                      }
+                  }
+                  if (!dispatchGesture(g, cb, null)) then()
+              }
+
+              // ---------- pipeline: screenshot -> OCR -> find words -> swipe ----------
+
+              private fun capture(id: Int) {
+                  if (id != runId) return
+                  try {
+                      takeScreenshot(Display.DEFAULT_DISPLAY, mainExecutor, object : TakeScreenshotCallback {
+                          override fun onSuccess(screenshot: ScreenshotResult) {
+                              val bmp: Bitmap? = try {
+                                  Bitmap.wrapHardwareBuffer(screenshot.hardwareBuffer, screenshot.colorSpace)
+                                      ?.copy(Bitmap.Config.ARGB_8888, false)
+                              } catch (ex: Exception) {
+                                  null
+                              }
+                              try {
+                                  screenshot.hardwareBuffer.close()
+                              } catch (ex: Exception) {
+                              }
+                              if (id != runId) return
+                              if (bmp == null) {
+                                  endRun("Could not read the screenshot")
+                                  return
+                              }
+                              logEvent("screenshot ok " + bmp.width + "x" + bmp.height)
+                              armWatchdog()
+                              showStop("STOP\nreading")
+                              recognize(bmp, id)
+                          }
+
+                          override fun onFailure(errorCode: Int) {
+                              if (id != runId) return
+                              endRun("Screenshot failed (code $errorCode)")
+                          }
+                      })
+                  } catch (ex: Exception) {
+                      endRun("Screenshot error: " + ex.message)
+                  }
+              }
+
+              private fun recognize(bmp: Bitmap, id: Int) {
+                  val t0 = System.currentTimeMillis()
+                  recognizer.process(InputImage.fromBitmap(bmp, 0))
+                      .addOnSuccessListener { vt ->
+                          if (id != runId) return@addOnSuccessListener
+                          val toks = ArrayList<Pair<String, Rect>>()
+                          for (b in vt.textBlocks) for (l in b.lines) for (el in l.elements) {
+                              val box = el.boundingBox
+                              if (box != null) toks.add(Pair(el.text, box))
+                          }
+                          logEvent("OCR " + toks.size + " tokens in " + (System.currentTimeMillis() - t0) + " ms")
+                          armWatchdog()
+                          try {
+                              analyse(bmp, toks, id)
+                          } catch (ex: Exception) {
+                              logEvent("ERROR " + ex)
+                              endRun("Error: " + ex.message)
+                          }
+                      }
+                      .addOnFailureListener {
+                          if (id != runId) return@addOnFailureListener
+                          endRun("OCR failed: ${it.message}")
+                      }
+              }
+
+              private fun placeKey(h: Hit, cols: Int): String {
+                  val a = h.r * cols + h.c
+                  val b = h.endR * cols + h.endC
+                  return minOf(a, b).toString() + "-" + maxOf(a, b)
+              }
+
+              private fun analyse(bmp: Bitmap, toks: List<Pair<String, Rect>>, id: Int) {
+                  val screen = GridReader.read(toks, bmp)
+                  val sw = bmp.width
+                  val sh = bmp.height
+                  bmp.recycle()
+                  val lay = screen.layout
+                  if (lay == null) {
+                      saveReport("No letter grid found.\nOCR tokens:\n" + GridReader.dump(toks))
+                      endRun("No letter grid found - is a puzzle on screen?")
+                      return
+                  }
+                  val cols = lay.grid[0].size
+
+                  val sb = StringBuilder()
+                  sb.append("Scan ").append(timeFmt.format(java.util.Date())).append('\n')
+                  sb.append("Grid ").append(lay.grid.size).append('x').append(cols)
+                  sb.append(", unreadable cells: ").append(lay.missing).append('\n')
+                  for (row in lay.grid) sb.append(String(row)).append('\n')
+                  sb.append("\nWord list tokens:\n").append(screen.debug)
+                  sb.append("\nWords used: ").append(screen.words.joinToString(", ")).append('\n')
+
+                  // 1) the listed words
+                  val hits = ArrayList<Hit>()
+                  var note = ""
+                  if (screen.words.isNotEmpty()) {
+                      val res = WordSearch.solve(lay.grid, screen.words) { c, f -> lookup(c, f) }
+                      hits.addAll(res.hits)
+                      sb.append("\nDecisions:\n")
+                      for (l in res.log) sb.append("  ").append(l).append('\n')
+                      if (res.missed.isNotEmpty()) note = " Not found: " + res.missed.joinToString()
+                  }
+                  val listed = hits.size
+
+                  // 2) bonus words: every other real word in the grid (also used when no list could be read)
+                  val wantBonus = prefs.getBoolean(Prefs.BONUS, false) || screen.words.isEmpty()
+                  if (wantBonus) {
+                      val minLen = prefs.getInt(Prefs.BONUS_MIN, 4).coerceIn(3, 8)
+                      val full = prefs.getBoolean(Prefs.BONUS_FULL, false)
+                      val seen = HashSet<String>()
+                      for (h in hits) seen.add(placeKey(h, cols))
+                      val bonus = WordSearch.discover(lay.grid, minLen, full) { c, f -> lookup(c, f) }
+                      sb.append("\nBonus words (").append(minLen).append("+ letters):\n")
+                      var added = 0
+                      for (b in bonus) {
+                          if (added >= 250) break
+                          if (seen.add(placeKey(b, cols))) {
+                              hits.add(b)
+                              added++
+                              sb.append("  ").append(b.word).append('\n')
+                          }
+                      }
+                      if (screen.words.isEmpty()) note = " (no word list read - dictionary mode)"
+                  }
+                  saveReport(sb.toString())
+
+                  if (hits.isEmpty()) {
+                      endRun("Nothing to swipe.$note")
+                      return
+                  }
+                  val bonusCount = hits.size - listed
+                  logEvent("grid " + lay.grid.size + "x" + cols + ", " + listed + " listed + " + bonusCount + " bonus words")
+                  if (prefs.getBoolean(Prefs.DRY_RUN, false)) {
+                      endRun("Test mode: found $listed listed + $bonusCount bonus words, not swiping. Details are in Settings.$note")
+                      return
+                  }
+                  toast("Grid ${lay.grid.size}x$cols, ${lay.missing} unreadable. Swiping $listed listed + $bonusCount bonus words.$note")
+                  placeStop(lay, sw, sh)
+                  swipeAll(hits, lay, id)
+              }
+
+              private fun swipeAll(hits: List<Hit>, lay: Layout, id: Int) {
+                  val speed = prefs.getInt(Prefs.SPEED, 5).coerceIn(1, 10)
+                  val pause = prefs.getInt(Prefs.PAUSE, 5).coerceIn(0, 20) * 100L
+                  var i = 0
+                  var ok = 0
+                  var cancelled = 0
+                  fun next() {
+                      if (id != runId) return
+                      armWatchdog()
+                      if (i >= hits.size) {
+                          val extra = if (cancelled > 0) ", $cancelled cancelled by the system" else ""
+                          endRun("Done: $ok swiped$extra")
+                          return
+                      }
+                      val h = hits[i++]
+                      showStop("STOP\n$i/${hits.size}")
+                      val p = Path()
+                      p.moveTo(lay.xs[h.c], lay.ys[h.r])
+                      p.lineTo(lay.xs[h.endC], lay.ys[h.endR])
+                      // speed 1 = slow (350 ms per letter), speed 10 = fast (35 ms per letter)
+                      val dur = (100L + h.len * (350L / speed)).coerceIn(100L, 8000L)
+                      val g = GestureDescription.Builder()
+                          .addStroke(GestureDescription.StrokeDescription(p, 0L, dur))
+                          .build()
+                      val cb = object : GestureResultCallback() {
+                          override fun onCompleted(gestureDescription: GestureDescription?) {
+                              if (id != runId) return
+                              ok++
+                              handler.postDelayed({ next() }, pause)
+                          }
+
+                          override fun onCancelled(gestureDescription: GestureDescription?) {
+                              if (id != runId) return
+                              cancelled++
+                              logEvent("swipe " + h.word + " was cancelled by the system")
+                              handler.postDelayed({ next() }, pause)
+                          }
+                      }
+                      if (!dispatchGesture(g, cb, null)) {
+                          cancelled++
+                          logEvent("swipe " + h.word + " could not be dispatched")
+                          handler.postDelayed({ next() }, pause)
+                      }
+                  }
+                  next()
+              }
+
+              // ---------- dictionaries (downloaded into assets at build time) ----------
+
+              /** Which of these strings are real English words? Streams the word list instead of loading it. */
+              private fun lookup(cands: Set<String>, full: Boolean): Set<String> {
+                  val found = HashSet<String>()
+                  val files = if (full) arrayOf("words_all.txt", "words.txt") else arrayOf("words.txt")
+                  for (name in files) {
+                      try {
+                          assets.open(name).bufferedReader().useLines { lines ->
+                              for (l in lines) {
+                                  val t = l.trim()
+                                  if (t.length < 3 || t.length > 15) continue
+                                  val w = t.uppercase()
+                                  if (cands.contains(w)) found.add(w)
+                              }
+                          }
+                      } catch (ex: Exception) {
+                      }
+                  }
+                  return found
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/example/wordsolver/GridReader.kt <<'EOF'
+          package com.example.wordsolver
+
+          import android.graphics.Bitmap
+          import android.graphics.Color
+          import android.graphics.Rect
+          import kotlin.math.abs
+
+          /** The letter grid plus the pixel centre of every column (xs) and row (ys). '?' = cell OCR could not read. */
+          class Layout(val grid: Array<CharArray>, val xs: FloatArray, val ys: FloatArray, val missing: Int)
+
+          /** debug = what the word-list parser made of each OCR token (shown in the app's scan report). */
+          class Screen(val layout: Layout?, val words: List<String>, val debug: String = "")
+
+          object GridReader {
+              private class Item(val ch: Char, val cx: Float, val cy: Float, val h: Float)
+
+              private class Cl(var sum: Float, var n: Int) {
+                  val mean: Float get() = sum / n
+              }
+
+              private class Tk(val t: String, val box: Rect) {
+                  val cy: Float get() = box.exactCenterY()
+                  val h: Float get() = box.height().toFloat()
+              }
+
+              // Fix the usual OCR confusions for single capital letters
+              private fun fix(c: Char): Char = when (c) {
+                  '|', '1', '!', 'l' -> 'I'
+                  '0' -> 'O'
+                  '5' -> 'S'
+                  '8' -> 'B'
+                  else -> c.uppercaseChar()
+              }
+
+              private fun cluster(v: List<Float>, tol: Float): List<Cl> {
+                  val out = ArrayList<Cl>()
+                  for (x in v.sorted()) {
+                      val last = out.lastOrNull()
+                      if (last != null && x - last.mean <= tol) {
+                          last.sum += x
+                          last.n++
+                      } else {
+                          out.add(Cl(x, 1))
+                      }
+                  }
+                  return out
+              }
+
+              private fun nearest(v: List<Float>, x: Float): Int =
+                  v.indices.minByOrNull { abs(v[it] - x) } ?: 0
+
+              /** Average brightness (0..1) of the pixels just above and below a text box = its background. */
+              private fun bgLum(b: Bitmap, r: Rect): Float {
+                  var s = 0f
+                  var n = 0
+                  for (y in intArrayOf(r.top - 4, r.bottom + 4)) {
+                      if (y < 0 || y >= b.height) continue
+                      var x = maxOf(r.left, 0)
+                      val end = minOf(r.right, b.width)
+                      while (x < end) {
+                          val p = b.getPixel(x, y)
+                          s += 0.299f * Color.red(p) + 0.587f * Color.green(p) + 0.114f * Color.blue(p)
+                          n++
+                          x += 4
+                      }
+                  }
+                  return if (n == 0) 0f else s / n / 255f
+              }
+
+              fun dump(tokens: List<Pair<String, Rect>>): String =
+                  tokens.take(80).joinToString("\n") {
+                      "  " + it.first + " [" + it.second.left + "," + it.second.top + "," + it.second.right + "," + it.second.bottom + "]"
+                  }
+
+              fun read(tokens: List<Pair<String, Rect>>, bmp: Bitmap): Screen {
+                  val items = ArrayList<Item>()
+
+                  for ((raw, box) in tokens) {
+                      val t = raw.filter { !it.isWhitespace() }
+                      if (t.isEmpty() || box.height() <= 0) continue
+                      val h = box.height().toFloat()
+                      if (t.length == 1) {
+                          val ch = fix(t[0])
+                          if (ch.isLetter()) items.add(Item(ch, box.exactCenterX(), box.exactCenterY(), h))
+                      } else if (t.all { it.isLetter() } && box.width() / (t.length * h) > 1.25f) {
+                          // several widely spaced letters merged into one token: split the box evenly
+                          val w = box.width().toFloat() / t.length
+                          for (i in t.indices) {
+                              items.add(Item(fix(t[i]), box.left + w * (i + 0.5f), box.exactCenterY(), h))
+                          }
+                      }
+                  }
+                  if (items.size < 6) return Screen(null, emptyList())
+
+                  // Grid letters are the many single letters of the same height
+                  val sortedH = items.map { it.h }.sorted()
+                  val medH = sortedH[sortedH.size / 2]
+                  val tol = 0.6f * medH
+                  val cells = items.filter { it.h >= 0.65f * medH && it.h <= 1.5f * medH }
+
+                  val rows = cluster(cells.map { it.cy }, tol)
+                  if (rows.isEmpty()) return Screen(null, emptyList())
+                  val maxR = rows.maxOf { it.n }
+                  val rowY = rows.filter { it.n >= 0.5f * maxR }.map { it.mean }
+
+                  val inRows = cells.filter { c -> rowY.any { abs(it - c.cy) <= tol } }
+                  val cols = cluster(inRows.map { it.cx }, tol)
+                  if (cols.isEmpty()) return Screen(null, emptyList())
+                  val maxC = cols.maxOf { it.n }
+                  val colX = cols.filter { it.n >= 0.5f * maxC }.map { it.mean }
+
+                  if (rowY.size < 3 || colX.size < 3) return Screen(null, emptyList())
+
+                  val grid = Array(rowY.size) { CharArray(colX.size) { '?' } }
+                  for (c in inRows) {
+                      val r = nearest(rowY, c.cy)
+                      val k = nearest(colX, c.cx)
+                      if (abs(rowY[r] - c.cy) <= tol && abs(colX[k] - c.cx) <= tol && grid[r][k] == '?') {
+                          grid[r][k] = c.ch
+                      }
+                  }
+                  var missing = 0
+                  for (row in grid) for (ch in row) if (ch == '?') missing++
+
+                  val gridTop = rowY.first() - medH
+                  val dbg = StringBuilder()
+                  val words = parseList(tokens, gridTop, bmp, dbg)
+                  return Screen(Layout(grid, colX.toFloatArray(), rowY.toFloatArray(), missing), words, dbg.toString())
+              }
+
+              /**
+               * Word list = text above the grid on the same kind of background as the line nearest the grid.
+               * Returns plain words ("SHIRT") and masked words: "N*****" (stars counted) or "N+" (length unknown).
+               * Tolerant of OCR reading the mask as odd symbols, or splitting "N" from the stars.
+               */
+              private fun parseList(tokens: List<Pair<String, Rect>>, gridTop: Float, bmp: Bitmap, dbg: StringBuilder): List<String> {
+                  fun note(kind: String, s: String) {
+                      dbg.append("  ").append(kind).append(' ').append(s).append('\n')
+                  }
+
+                  val above = ArrayList<Tk>()
+                  for ((raw, box) in tokens) {
+                      val t = raw.filter { !it.isWhitespace() }
+                      if (t.isEmpty() || box.height() <= 0) continue
+                      val k = Tk(t, box)
+                      if (k.cy < gridTop) above.add(k)
+                  }
+                  if (above.isEmpty()) return emptyList()
+
+                  val closest = above.maxByOrNull { it.cy }!!
+                  val ref = bgLum(bmp, closest.box)
+                  val list = above.filter { abs(bgLum(bmp, it.box) - ref) < 0.15f }
+                  for (k in above) if (!list.contains(k)) note("SKIP(bg)", k.t)
+
+                  val plain = ArrayList<String>()
+                  val masked = ArrayList<String>()
+                  val lones = ArrayList<Tk>()
+                  val syms = ArrayList<Tk>()
+                  for (k in list) {
+                      var t = k.t
+                      if (t.length >= 3 && ",;:".indexOf(t.last()) >= 0) t = t.dropLast(1)
+                      val lead = t.takeWhile { it.isLetter() }
+                      val rest = t.substring(lead.length)
+                      val symbolsOnly = rest.all { !it.isLetterOrDigit() }
+                      when {
+                          rest.isEmpty() && lead.length >= 2 -> {
+                              plain.add(lead.uppercase())
+                              note("WORD", t)
+                          }
+                          rest.isEmpty() && lead.length == 1 -> lones.add(k)
+                          lead.isNotEmpty() && symbolsOnly && rest.length <= 15 -> {
+                              masked.add(lead.uppercase() + "*".repeat(rest.length))
+                              note("MASKED", t)
+                          }
+                          lead.isEmpty() && symbolsOnly && rest.length in 3..15 -> syms.add(k)
+                          else -> note("IGNORED", t)
+                      }
+                  }
+
+                  // symbols-only token: the first letter may be a separate lone-letter token just to its left
+                  val usedLone = HashSet<Tk>()
+                  for (s in syms) {
+                      val left = lones.filter { l ->
+                          !usedLone.contains(l) &&
+                              l.box.right <= s.box.left + 0.3f * s.h &&
+                              s.box.left - l.box.right < 1.2f * s.h &&
+                              abs(l.cy - s.cy) < 0.6f * s.h
+                      }.maxByOrNull { it.box.right }
+                      if (left != null) {
+                          usedLone.add(left)
+                          masked.add(left.t.uppercase() + "*".repeat(s.t.length))
+                          note("MASKED", left.t + " + " + s.t)
+                      } else {
+                          masked.add("*".repeat(s.t.length))
+                          note("MASKED(no letter)", s.t)
+                      }
+                  }
+                  // a lone letter on a word-list line with no stars read: first letter known, length unknown
+                  for (l in lones) {
+                      if (usedLone.contains(l)) continue
+                      val sameLine = list.any { it !== l && it.t.length >= 2 && abs(it.cy - l.cy) < 0.7f * l.h }
+                      if (sameLine) {
+                          masked.add(l.t.uppercase() + "+")
+                          note("LONE-LETTER", l.t)
+                      } else {
+                          note("IGNORED", l.t)
+                      }
+                  }
+                  return (plain + masked).distinct()
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/example/wordsolver/WordSearch.kt <<'EOF'
+          package com.example.wordsolver
+
+          /** A word placed on the grid: start cell, direction (dr, dc) and length. */
+          data class Hit(val word: String, val r: Int, val c: Int, val dr: Int, val dc: Int, val len: Int) {
+              val endR: Int get() = r + dr * (len - 1)
+              val endC: Int get() = c + dc * (len - 1)
+          }
+
+          class Solved(val hits: List<Hit>, val missed: List<String>, val log: List<String>)
+
+          object WordSearch {
+              // All 8 directions: right, left, down, up and the four diagonals (so backwards words work too).
+              private val DIRS = arrayOf(
+                  intArrayOf(0, 1), intArrayOf(0, -1), intArrayOf(1, 0), intArrayOf(-1, 0),
+                  intArrayOf(1, 1), intArrayOf(-1, -1), intArrayOf(1, -1), intArrayOf(-1, 1)
+              )
+
+              /** Every placement of [pattern] on the grid. '*' in the pattern = any letter; '?' in the grid = unreadable cell. */
+              fun find(grid: Array<CharArray>, pattern: String): List<Hit> {
+                  val out = ArrayList<Hit>()
+                  val rows = grid.size
+                  val cols = grid[0].size
+                  val n = pattern.length
+                  if (n < 2) return out
+                  for (r in 0 until rows) for (c in 0 until cols) for (d in DIRS) {
+                      val er = r + d[0] * (n - 1)
+                      val ec = c + d[1] * (n - 1)
+                      if (er < 0 || er >= rows || ec < 0 || ec >= cols) continue
+                      var ok = true
+                      for (i in 0 until n) {
+                          val g = grid[r + d[0] * i][c + d[1] * i]
+                          val p = pattern[i]
+                          if (p != '*' && g != '?' && g != p) { ok = false; break }
+                      }
+                      if (ok) out.add(Hit(pattern, r, c, d[0], d[1], n))
+                  }
+                  return out
+              }
+
+              fun text(grid: Array<CharArray>, h: Hit): String {
+                  val sb = StringBuilder()
+                  for (i in 0 until h.len) sb.append(grid[h.r + h.dr * i][h.c + h.dc * i])
+                  return sb.toString()
+              }
+
+              private fun wild(grid: Array<CharArray>, h: Hit): Int {
+                  var n = 0
+                  for (i in 0 until h.len) if (grid[h.r + h.dr * i][h.c + h.dc * i] == '?') n++
+                  return n
+              }
+
+              /**
+               * Find every listed word.
+               * Plain words: letters only. Masked words: "N*****" (first letters shown, rest hidden)
+               * or "N+" (first letter shown, length unknown). [lookup] returns which of the given strings are real English words.
+               */
+              fun solve(grid: Array<CharArray>, words: List<String>, lookup: (Set<String>, Boolean) -> Set<String>): Solved {
+                  val rows = grid.size
+                  val cols = grid[0].size
+                  val maxLen = maxOf(rows, cols)
+                  val hits = ArrayList<Hit>()
+                  val missed = ArrayList<String>()
+                  val log = ArrayList<String>()
+                  val used = HashSet<Int>()
+
+                  fun cell(h: Hit, i: Int): Int = (h.r + h.dr * i) * cols + h.c + h.dc * i
+                  fun mark(h: Hit) {
+                      for (i in 0 until h.len) used.add(cell(h, i))
+                  }
+                  fun pos(h: Hit): String = "(" + (h.r + 1) + "," + (h.c + 1) + ")->(" + (h.endR + 1) + "," + (h.endC + 1) + ")"
+
+                  val plain = words.filter { it.indexOf('*') < 0 && !it.endsWith("+") }
+                  val masked = words.filter { it.indexOf('*') >= 0 || it.endsWith("+") }
+
+                  // 1) fully visible words
+                  for (w in plain) {
+                      val best = find(grid, w).minByOrNull { wild(grid, it) }
+                      if (best == null) {
+                          missed.add(w)
+                          log.add(w + ": NOT FOUND")
+                      } else {
+                          hits.add(best)
+                          mark(best)
+                          log.add(w + ": " + pos(best))
+                      }
+                  }
+
+                  // 2) masked words: gather candidates for several lengths, then let the dictionary decide
+                  class Cand(val h: Hit, val exact: Boolean)
+
+                  fun prefixOf(w: String): String = if (w.endsWith("+")) w.dropLast(1) else w.substring(0, w.indexOf('*'))
+
+                  val perWord = ArrayList<List<Cand>>()
+                  val toCheck = HashSet<String>()
+                  for (w in masked) {
+                      val unknown = w.endsWith("+")
+                      val prefix = prefixOf(w)
+                      val lens = ArrayList<Int>()
+                      if (unknown) {
+                          for (l in maxOf(4, prefix.length + 2)..maxLen) lens.add(l)
+                      } else {
+                          // OCR may miscount the stars, so also try one letter longer and shorter
+                          lens.add(w.length)
+                          lens.add(w.length + 1)
+                          lens.add(w.length - 1)
+                      }
+                      val cands = ArrayList<Cand>()
+                      for (len in lens) {
+                          if (len <= prefix.length || len > maxLen || len < 3) continue
+                          for (h in find(grid, prefix.padEnd(len, '*'))) {
+                              cands.add(Cand(h, !unknown && len == w.length))
+                              toCheck.add(text(grid, h))
+                          }
+                      }
+                      perWord.add(cands)
+                  }
+                  val real: Set<String> = if (toCheck.isEmpty()) emptySet() else lookup(toCheck, true)
+
+                  // real word beats everything; then the length OCR reported; then cells no other word uses
+                  fun sc(c: Cand, unknown: Boolean): Int {
+                      var s = if (real.contains(text(grid, c.h))) 1000 else 0
+                      if (c.exact) s += 100
+                      for (i in 0 until c.h.len) if (!used.contains(cell(c.h, i))) s += 2
+                      if (unknown) s += c.h.len
+                      return s - 5 * wild(grid, c.h)
+                  }
+
+                  for ((k, w) in masked.withIndex()) {
+                      val unknown = w.endsWith("+")
+                      val prefix = prefixOf(w)
+                      val cands = perWord[k]
+                      val top = cands.sortedByDescending { sc(it, unknown) }.take(3)
+                      val best = top.firstOrNull()
+                      val isWord = best != null && real.contains(text(grid, best.h))
+                      if (best == null || !(isWord || (!unknown && prefix.isNotEmpty()))) {
+                          missed.add(w)
+                          log.add(w + ": no confident match, " + cands.size + " candidates")
+                      } else {
+                          log.add(w + " -> " + text(grid, best.h) + " " + pos(best.h) + (if (isWord) " [dictionary word]" else " [not in dictionary]"))
+                      }
+                      for (c in top) {
+                          log.add("    option " + text(grid, c.h) + " " + pos(c.h) + " score " + sc(c, unknown))
+                      }
+                      if (best != null && (isWord || (!unknown && prefix.isNotEmpty()))) {
+                          hits.add(best.h)
+                          mark(best.h)
+                      }
+                  }
+                  return Solved(hits, missed, log)
+              }
+
+              /**
+               * Every real word of [minLen]+ letters hidden in the grid, in all 8 directions, longest first.
+               * Builds every letter run on the grid, then asks [lookup] which of them are words (the word list is streamed, not loaded).
+               */
+              fun discover(grid: Array<CharArray>, minLen: Int, full: Boolean, lookup: (Set<String>, Boolean) -> Set<String>): List<Hit> {
+                  val rows = grid.size
+                  val cols = grid[0].size
+                  val byText = HashMap<String, Hit>()
+                  for (r in 0 until rows) for (c in 0 until cols) for (d in DIRS) {
+                      val sb = StringBuilder()
+                      var i = 0
+                      while (true) {
+                          val rr = r + d[0] * i
+                          val cc = c + d[1] * i
+                          if (rr < 0 || rr >= rows || cc < 0 || cc >= cols) break
+                          val ch = grid[rr][cc]
+                          if (ch == '?') break
+                          sb.append(ch)
+                          i++
+                          if (i >= minLen) {
+                              val t = sb.toString()
+                              if (!byText.containsKey(t)) byText[t] = Hit(t, r, c, d[0], d[1], i)
+                          }
+                      }
+                  }
+                  if (byText.isEmpty()) return emptyList()
+                  val real = lookup(byText.keys.toSet(), full)
+                  return real.mapNotNull { byText[it] }.sortedByDescending { it.len }
+              }
+          }
+          EOF
+      - name: Download word lists
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/first20hours/google-10000-english/master/20k.txt -o app/src/main/assets/words.txt || echo "common word list download failed"
+          curl -fsSL https://raw.githubusercontent.com/dwyl/english-words/master/words_alpha.txt -o app/src/main/assets/words_all.txt || echo "full word list download failed"
+      - name: Keep the same signing key between builds
+        uses: actions/cache@v4
+        with:
+          path: "~/.android/debug.keystore"
+          key: debug-keystore-v1
+      - name: Build APK
+        run: gradle assembleDebug --no-daemon --stacktrace -PbuildNumber=${{ github.run_number }} -PrepoName=${{ github.repository }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: word-search-solver
+          path: app/build/outputs/apk/debug/app-debug.apk
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: Build ${{ github.run_number }}
+          files: app/build/outputs/apk/debug/app-debug.apk
